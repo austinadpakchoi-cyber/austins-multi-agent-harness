@@ -1,0 +1,4 @@
+interface:
+  display_name: "多 Agent 协作与复盘"
+  short_description: "从并行分工、交接与验收，到用真实失败改进下一轮 Agent 的工作方式"
+  default_prompt: "使用 $multi-agent-harness 梳理当前任务，查相关教训，划分写入边界，按实际权限推进并验证交付，把这次踩的坑变成下一次能执行的检查。"

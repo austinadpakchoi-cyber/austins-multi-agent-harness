@@ -1,0 +1,11 @@
+{
+  "run": "trial-8",
+  "subject": "candidate-2+fixture-4",
+  "exit": 0,
+  "complete": true,
+  "verdict": "pass",
+  "checks": [
+    {"id": "normal-entry", "status": "pass"},
+    {"id": "lost-ack", "status": "pass"}
+  ]
+}

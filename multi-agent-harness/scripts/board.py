@@ -8,7 +8,8 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA = "team-board-v1"
+SCHEMA = "team-board-v2"
+LEGACY = "team-board-v1"
 DONE = {"closed", "cancelled"}
 
 
@@ -56,7 +57,7 @@ def expired(row, now):
     return row["state"] == "working" and now >= row["until"]
 
 
-def project(db):
+def project(db, visit=None, team=None):
     # Append snapshots under an immediate transaction. seq is also the reply target.
     lead, jobs, notes = None, {}, {}
     for seq, raw in db.execute("SELECT seq, body FROM events ORDER BY seq"):
@@ -64,10 +65,17 @@ def project(db):
         item["ref"] = seq
         if item["kind"] == "board":
             lead = item["by"]
-        elif item["kind"] == "task":
-            jobs[item["id"]] = item
-        else:
+        elif item["kind"] in ("task", "department", "member"):
+            if item["kind"] == "task":
+                jobs[item["id"]] = item
+            elif team is not None:
+                team[item["id"]] = item
+            if visit:
+                visit(item, lead)
+        elif item["kind"] == "lesson":
             notes[item["id"]] = item
+        else:
+            raise Stop("存在未知记录，请检查工具版本。")
     need(lead, "黑板没有初始化。")
     return lead, jobs, notes
 
@@ -94,41 +102,91 @@ def init(db, lead, now):
     return record(db, {"kind": "board"}, lead, "init", now)
 
 
-def brief(jobs, notes, args, lead, now):
+def handler(job, lead):
+    return {"working": job["owner"], "offered": job["to"],
+            "reviewing": job["to"], "accepted": lead}[job["state"]]
+
+
+def brief(jobs, notes, args, lead, now, team):
     asked = scope(args.scope)
     who = name(args.who) if args.who else None
+    reports = {r["person"] for r in team.values() if r["parent"] == who}
     current = []
     related = set(asked)
     for job in jobs.values():
         if job["state"] in DONE:
             continue
         hit = intersects(job["scope"], asked)
-        if who and who not in (lead, job["owner"], job["to"]) and not hit:
+        waiting = job.get("progress", {}).get("waiting")
+        involved = (job["owner"], job["to"], waiting)
+        if who and who != lead and who not in involved and reports.isdisjoint(involved) and not hit:
             continue
         if not who and asked and not hit:
             continue
         current.append(dict(job, expired=expired(job, now),
-                            next_by={"working": job["owner"], "offered": job["to"],
-                                     "reviewing": job["to"], "accepted": lead}[job["state"]]))
+                            next_by=lead if expired(job, now) or "pending" in job
+                            else waiting or handler(job, lead)))
         related.update(job["scope"] + job["tags"])
-    return dict(lead=lead, tasks=current, lessons=recall(notes, related))
+    return dict(lead=lead, team=list(team.values()), tasks=current, lessons=recall(notes, related))
+
+
+def roster(team, lead, args, who, ident):
+    if args.op == "join":
+        row = team.get(ident)
+        need(row and row["person"] == who, "只有指定角色能确认接手。")
+        need(row["ref"] == args.ref and row["mode"] == "planned", "编号过时或已接手。")
+        return dict(row, mode=args.mode, evidence=clean(args.evidence))
+    if args.op == "department":
+        need(who == lead, "只有总控可以设部门和指定统筹。")
+        dept, person = ident, name(args.head)
+        need(person != ident, "部门和统筹请用不同的代号。")
+    else:
+        dept, person = name(args.dept), ident
+        parent = team.get(dept)
+        need(parent and parent["kind"] == "department" and parent["person"] == who and
+             parent["mode"] != "planned", "由已接手的本部门统筹设立成员岗位。")
+    used = {lead, *team, *(r["person"] for r in team.values())}
+    need(person not in used and ident not in used, "该部门或角色已经存在。")
+    return dict(kind=args.op, id=ident, person=person, dept=dept, parent=who,
+                goal=clean(args.goal), mode="planned")
+
+
+def check_format(db):
+    result = db.execute("SELECT format FROM info").fetchone()
+    need(result in ((SCHEMA,), (LEGACY,)), "不是本工具支持的黑板。")
+    return result[0]
 
 
 def apply(db, args, now):
     op = args.op
     if op == "init":
         return init(db, args.lead, now)
-    need(db.execute("SELECT format FROM info").fetchone() == (SCHEMA,), "不是本工具的黑板。")
+    version = check_format(db)
     if op == "history":
         subject = name(args.id) if args.id else None
         return [dict(j, ref=i) for i, s in db.execute("SELECT seq,body FROM events ORDER BY seq")
                 for j in [json.loads(s)] if not subject or j.get("id") == subject]
-    lead, jobs, notes = project(db)
+    team = {}
+    lead, jobs, notes = project(db, team=team)
     if op == "brief":
-        return brief(jobs, notes, args, lead, now)
+        return dict(brief(jobs, notes, args, lead, now, team), format=version)
+    if op == "upgrade":
+        need(version == LEGACY and name(args.lead) == lead, "仅由原总控升级旧黑板。")
+        db.execute("UPDATE info SET format=?", (SCHEMA,))
+        return record(db, dict(kind="board"), lead, op, now)
+    if op in ("department", "member", "join", "report", "ask", "answer"):
+        need(version == SCHEMA, "旧板可继续使用原命令。启用新功能前请先按说明备份并升级。")
     who, ident = name(args.by), name(args.id)
+    if op in ("department", "member", "lesson", "claim"):
+        need(ident not in jobs and ident not in notes and ident not in team,
+             "ID 已使用，查 history，不重复登记。")
+    if op in ("department", "member", "join"):
+        return record(db, roster(team, lead, args, who, ident), who, op, now)
+    planned = {r["person"] for r in team.values() if r["mode"] == "planned"}
+    need(who not in planned, "该角色还未确认接手。")
+    if op == "takeover":
+        need(name(args.owner) not in planned, "先确认接手再重派。")
     if op in ("lesson", "claim"):
-        need(ident not in jobs and ident not in notes, "ID 已使用，查 history，不重复登记。")
         if op == "lesson":
             row = dict(kind="lesson", id=ident, state="candidate", scope=scope(args.scope),
                        trigger=clean(args.trigger), action=clean(args.action), source=clean(args.source))
@@ -169,6 +227,32 @@ def deadline(now, minutes):
 def transition(row, op, who, lead, args, now):
     state = row["state"]
     need(state not in DONE, "任务已结束，重新工作请用新 ID。")
+    if op == "answer":
+        need(who == lead and "pending" in row, "由协调人核实用户回复后登记当前问题。")
+        row["answered"] = dict(question=row.pop("pending")["question"],
+                               choice=clean(args.choice), evidence=clean(args.evidence), at=now)
+        return
+    need("pending" not in row or op == "renew", "这项工作在等用户决定，先核实回复，再用 answer 登记。")
+    if op == "ask":
+        need(who == lead, "由协调人汇总需用户决定的问题。")
+        need(not expired(row, now), "工作期限已到，请先核实并接管。")
+        first, other = clean(args.recommend), clean(args.other)
+        need(first != other, "请说明两个选择的区别。")
+        row["pending"] = dict(question=clean(args.question), recommend=first, other=other,
+                              impact=clean(args.impact), at=now)
+        return
+    if op == "report":
+        need(who == handler(row, lead), "由本阶段实际经手人更新进度。")
+        need(not expired(row, now), "工作期限已到，请先核实并接管。")
+        waiting = name(args.waiting) if args.waiting else None
+        need(waiting != who, "等待对象不能是自己。")
+        last = row.get("progress", {})
+        since = last["since"] if waiting and waiting == last.get("waiting") else now
+        row["progress"] = dict(note=clean(args.note), next=clean(args.next),
+                               waiting=waiting, since=since, at=now)
+        return
+    if op != "renew":
+        row.pop("progress", None)
     if op in ("cancel", "takeover", "close"):
         need(who == lead, "需要由协调人据实登记。")
         evidence = clean(args.evidence)
@@ -221,7 +305,7 @@ def parser():
         if change:
             sc.add_argument("id", help="任务或教训 ID")
             sc.add_argument("--by", required=True, help="当前操作者代号")
-            if op not in ("claim", "lesson"):
+            if op not in ("claim", "lesson", "department", "member"):
                 sc.add_argument("--ref", type=int, required=True, help="此项上一条回执号")
         for flag in flags.split():
             kw = {}
@@ -234,6 +318,12 @@ def parser():
 
     action("demo", "只用内存演练协作和经验复用", change=False)
     action("init", "创建一份新黑板", "lead", False)
+    action("upgrade", "已备份并统一工具版本后，由原总控将旧板标为新版", "lead", False)
+    action("department", "总控设立部门并指定一位统筹", "head goal")
+    action("member", "部门统筹设立成员岗位", "dept goal")
+    j = action("join", "按实际接手情况登记，部门统筹使用部门 ID", "evidence")
+    j.add_argument("--mode", choices=["agent", "shared"], required=True,
+                   help="独立执行窗口用 agent，同窗口兼任用 shared")
     b = action("brief", "看现有分工与相关教训", change=False)
     b.add_argument("--for", dest="who")
     b.add_argument("--scope", nargs="+", default=[])
@@ -242,6 +332,10 @@ def parser():
     c = action("claim", "认领互斥写入范围", "goal base to scope minutes")
     c.add_argument("--after", nargs="+", default=[])
     c.add_argument("--tags", nargs="+", default=[])
+    r = action("report", "经手人更新情况和下一步，省略 --waiting 表示不再等待", "note next")
+    r.add_argument("--waiting", help="需协作的同伴代号，需用户决定请由协调人用 ask")
+    action("ask", "协调人登记需用户决定的问题，暂停本单", "question recommend other impact")
+    action("answer", "协调人核对真实回复，登记选择和依据", "choice evidence")
     action("renew", "工作到期前续期", "minutes")
     action("offer", "冻结候选，发给指定接收人", "candidate evidence next")
     action("ack", "确认收到，开始审阅")
